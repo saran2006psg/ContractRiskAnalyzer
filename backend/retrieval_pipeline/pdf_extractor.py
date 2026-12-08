@@ -5,19 +5,21 @@ This module provides functionality to extract text content from PDF files
 using PyMuPDF (fitz), with OCR fallback for scanned/image-only pages.
 """
 
+from __future__ import annotations
+
 import logging
 import os
 from typing import Optional
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 try:
     import fitz  # PyMuPDF
 except ImportError:
-    raise ImportError(
-        "PyMuPDF is required for PDF extraction. "
-        "Install it with: pip install PyMuPDF"
-    )
+    fitz = None
 
 try:
     import easyocr  # type: ignore
@@ -68,8 +70,12 @@ def _get_ocr_reader():
         return None
 
 
-def _render_page_for_ocr(page: fitz.Page) -> np.ndarray:
+def _render_page_for_ocr(page: "fitz.Page") -> "np.ndarray":
     """Render a PDF page to an RGB image array for OCR."""
+    if np is None:
+        raise ImportError("numpy is required for PDF OCR rendering.")
+    if fitz is None:
+        raise ImportError("PyMuPDF is required for PDF extraction. Install it with: pip install PyMuPDF")
     matrix = fitz.Matrix(OCR_RENDER_SCALE, OCR_RENDER_SCALE)
     pix = page.get_pixmap(matrix=matrix, alpha=False)
 
@@ -127,6 +133,12 @@ def extract_pdf_text(file_path: str) -> str:
     # Validate file extension
     if not file_path.lower().endswith('.pdf'):
         raise ValueError(f"File must be a PDF: {file_path}")
+
+    if fitz is None:
+        raise ImportError(
+            "PyMuPDF is required for PDF extraction. "
+            "Install it with: pip install PyMuPDF"
+        )
     
     logger.info(f"Starting PDF text extraction: {file_path}")
     
@@ -205,6 +217,12 @@ def validate_pdf(file_path: str) -> bool:
     
     if not file_path.lower().endswith('.pdf'):
         return False
+
+    if fitz is None:
+        raise ImportError(
+            "PyMuPDF is required for PDF extraction. "
+            "Install it with: pip install PyMuPDF"
+        )
     
     try:
         doc = fitz.open(file_path)

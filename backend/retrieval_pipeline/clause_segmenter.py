@@ -6,14 +6,22 @@ using regex patterns for numbered sections, articles, and paragraph breaks.
 """
 
 import logging
+import math
 import re
 from typing import List, Any
-
-import pandas as pd
 
 from .config import MIN_CLAUSE_LENGTH
 
 logger = logging.getLogger(__name__)
+
+
+def _is_missing_value(value: Any) -> bool:
+    """Return True when value is None, NaN, or a missing sentinel."""
+    if value is None:
+        return True
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    return value.__class__.__name__ in {"NAType", "NaTType"}
 
 
 def preprocess_text(text: Any) -> str:
@@ -35,8 +43,8 @@ def preprocess_text(text: Any) -> str:
         >>> preprocess_text("  Multiple   spaces\\n\\nand newlines  ")
         'Multiple spaces and newlines'
     """
-    # Handle NaN, None, or non-string values
-    if pd.isna(text) or text is None:
+    # Handle NaN, None, or missing values
+    if _is_missing_value(text):
         return ""
     
     text = str(text)

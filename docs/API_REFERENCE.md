@@ -73,6 +73,25 @@ Similar clause object:
 - `clause_type`
 - optional: `match_id`, `rule_id`, `rule_name`
 
+## 3B. Analyze Raw Contract Text
+
+`POST /analyze-text`
+
+Content type:
+
+- `application/json`
+
+Request body:
+
+- `text`: raw contract text (required, max 200,000 characters)
+- `title`: optional label stored as the session name (defaults to `pasted_contract.txt`)
+- `agreement_type`: string (optional; defaults from config)
+- `user_type`: string (optional; defaults from config)
+
+Response:
+
+- Same `AnalysisResponse` schema as `POST /analyze` (`results`, `session_id`, `agreement_type`, `user_type`).
+
 ## 4. Summarize Contract
 
 `POST /summarize`
@@ -155,6 +174,19 @@ Message object:
 - `confidence` (optional)
 - `fallback_used`
 - `citations`
+
+## 7. Delete Chat Session
+
+`DELETE /chat/sessions/{session_id}`
+
+Purpose:
+
+- Permanently remove a stored contract analysis session and its chat messages.
+
+Response:
+
+- `deleted`: boolean (`true`)
+- `session_id`: deleted session identifier
 
 ## Error Codes
 

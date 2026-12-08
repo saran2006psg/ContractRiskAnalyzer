@@ -244,6 +244,27 @@ def touch_session(session_id: str) -> None:
             conn.close()
 
 
+def delete_session(session_id: str) -> bool:
+    """Delete a chat session and all associated messages. Returns True if deleted."""
+    if not session_id:
+        return False
+    with _db_lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                "DELETE FROM chat_messages WHERE session_id = ?",
+                (session_id,),
+            )
+            cursor = conn.execute(
+                "DELETE FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+
 def add_message(
     session_id: str,
     role: str,

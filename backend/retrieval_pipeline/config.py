@@ -8,13 +8,13 @@ including Pinecone settings, embedding model configuration, and logging setup.
 import logging
 import os
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 from .agreement_profiles import AGREEMENT_USER_TYPE_MAP, DEFAULT_AGREEMENT_TYPE
-
-
-# Load .env once so all processes share the same runtime settings.
-load_dotenv()
 
 # ============================================================================
 # Pinecone Configuration

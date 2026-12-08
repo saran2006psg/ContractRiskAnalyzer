@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 # Bootstrap imports: Ensure the backend directory is in the Python path
 backend_dir = os.path.dirname(os.path.abspath(__file__))
@@ -26,6 +26,7 @@ from chat_session_store import (
     add_message,
     cleanup_expired_sessions,
     create_session,
+    delete_session,
     get_messages,
     get_session,
     init_db,
@@ -33,7 +34,7 @@ from chat_session_store import (
     list_sessions,
     touch_session,
 )
-from retrieval_pipeline import analyze_contract
+from retrieval_pipeline import analyze_contract, analyze_contract_text
 from retrieval_pipeline.agreement_profiles import (
     get_agreement_type_user_type_map,
     validate_agreement_selection,
@@ -205,6 +206,23 @@ class ChatSessionDetailResponse(BaseModel):
     updated_at: float
 
 
+class AnalyzeTextRequest(BaseModel):
+    """Raw contract text payload for direct analysis without PDF upload."""
+    text: str
+    title: Optional[str] = None
+    agreement_type: str = DEFAULT_CONTEXT_AGREEMENT_TYPE
+    user_type: str = DEFAULT_CONTEXT_USER_TYPE
+
+
+class DeleteSessionResponse(BaseModel):
+    """Confirmation payload returned when deleting a chat session."""
+    deleted: bool
+    session_id: str
+
+
+MAX_RAW_TEXT_CHARS = 200_000
+
+
 # Health check endpoint
 @app.get("/health", response_model=HealthResponse)
 async def health_check():
@@ -242,6 +260,92 @@ async def get_agreement_options() -> AgreementOptionsResponse:
         for agreement_type, user_types in get_agreement_type_user_type_map().items()
     ]
     return AgreementOptionsResponse(options=options)
+
+
+def _build_clause_results(analyses: List[Dict[str, Any]]) -> List[ClauseResult]:
+    """Convert internal pipeline clause analyses into API ClauseResult models."""
+    return [
+        ClauseResult(
+            clause=analysis.get("clause_text", ""),
+            risk_level=analysis.get("risk_level", "UNKNOWN"),
+            explanation=analysis.get("explanation", ""),
+            similar_clauses=[
+                SimilarClause(
+                    text=sc.get("text", ""),
+                    score=float(sc.get("score", 0.0)),
+                    severity=sc.get("severity", "unknown"),
+                    clause_type=sc.get("clause_type", "unknown"),
+                    match_id=sc.get("match_id") or None,
+                    rule_id=sc.get("rule_id") or None,
+                    rule_name=sc.get("rule_name") or None,
+                )
+                for sc in analysis.get("similar_clauses", [])
+            ],
+        )
+        for analysis in analyses
+    ]
+
+
+async def _analyze_uploaded_pdf(
+    file: UploadFile,
+    agreement_type: str,
+    user_type: str,
+    error_prefix: str = "Contract analysis failed",
+) -> Tuple[str, str, str, List[Dict[str, Any]]]:
+    """Validate an uploaded PDF, run the analysis pipeline, and clean up temp files."""
+    filename = (file.filename or "").strip()
+    if not filename.lower().endswith(".pdf"):
+        logger.warning(f"Invalid file type: {file.filename}")
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF files are accepted. Please upload a .pdf file.",
+        )
+
+    try:
+        resolved_agreement_type, resolved_user_type = validate_agreement_selection(agreement_type, user_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    temp_path = None
+    try:
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded PDF file is empty.")
+
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as temp_file:
+            temp_path = temp_file.name
+            temp_file.write(content)
+
+        logger.info(f"Saved upload to temporary file: {temp_path}")
+
+        if not validate_pdf(temp_path):
+            logger.warning("PDF validation failed for uploaded file: %s", filename)
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or corrupted PDF file.",
+            )
+
+        logger.info("Starting contract analysis pipeline...")
+        analyses = analyze_contract(
+            temp_path,
+            verbose=False,
+            agreement_type=resolved_agreement_type,
+            user_type=resolved_user_type,
+        )
+        logger.info(f"Analysis complete: {len(analyses)} clauses analyzed")
+        return filename, resolved_agreement_type, resolved_user_type, analyses
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("%s: %s", error_prefix, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{error_prefix}: {str(exc)}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+                logger.info(f"Cleaned up temporary file: {temp_path}")
+            except Exception as cleanup_exc:
+                logger.warning(f"Failed to delete temporary file: {cleanup_exc}")
 
 
 # Main analysis endpoint
@@ -286,111 +390,69 @@ async def analyze_contract_endpoint(
              -F "file=@contract.pdf"
     """
     logger.info(f"Received upload: {file.filename}")
-    
-    # Validate file type
-    if not file.filename.lower().endswith('.pdf'):
-        logger.warning(f"Invalid file type: {file.filename}")
+    filename, resolved_agreement_type, resolved_user_type, analyses = await _analyze_uploaded_pdf(
+        file,
+        agreement_type,
+        user_type,
+        error_prefix="Contract analysis failed",
+    )
+
+    results = _build_clause_results(analyses)
+    session_summary = build_summary(analyses)
+    session_id = create_session(filename or "uploaded_contract.pdf", analyses, session_summary)
+
+    return AnalysisResponse(
+        results=results,
+        session_id=session_id,
+        agreement_type=resolved_agreement_type,
+        user_type=resolved_user_type,
+    )
+
+
+@app.post("/analyze-text", response_model=AnalysisResponse)
+async def analyze_contract_text_endpoint(payload: AnalyzeTextRequest):
+    """Analyze raw contract text for risky clauses and open a persistent chat session."""
+    raw_text = (payload.text or "").strip()
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Contract text cannot be empty.")
+    if len(raw_text) > MAX_RAW_TEXT_CHARS:
         raise HTTPException(
             status_code=400,
-            detail="Only PDF files are accepted. Please upload a .pdf file."
+            detail=f"Contract text is too long (max {MAX_RAW_TEXT_CHARS} characters).",
         )
-    
+
     try:
-        agreement_type, user_type = validate_agreement_selection(agreement_type, user_type)
+        resolved_agreement_type, resolved_user_type = validate_agreement_selection(
+            payload.agreement_type,
+            payload.user_type,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    # Create a temporary file to store the upload
-    temp_file = None
-    temp_path = None
-    
     try:
-        # Create temporary file
-        temp_file = tempfile.NamedTemporaryFile(
-            suffix='.pdf',
-            delete=False
-        )
-        temp_path = temp_file.name
-        
-        # Write uploaded file to temp location
-        content = await file.read()
-        temp_file.write(content)
-        temp_file.close()
-        
-        logger.info(f"Saved upload to temporary file: {temp_path}")
-        
-        # Validate PDF structure
-        try:
-            validate_pdf(temp_path)
-        except ValueError as e:
-            logger.warning(f"PDF validation failed: {e}")
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid PDF file: {str(e)}"
-            )
-        
-        # Run analysis pipeline
-        logger.info("Starting contract analysis pipeline...")
-        analyses = analyze_contract(
-            temp_path,
+        analyses = analyze_contract_text(
+            raw_text,
             verbose=False,
-            agreement_type=agreement_type,
-            user_type=user_type,
+            agreement_type=resolved_agreement_type,
+            user_type=resolved_user_type,
         )
-        logger.info(f"Analysis complete: {len(analyses)} clauses analyzed")
-        
-        # Transform results to match frontend spec
-        results = [
-            ClauseResult(
-                clause=analysis["clause_text"],
-                risk_level=analysis["risk_level"],
-                explanation=analysis["explanation"],
-                similar_clauses=[
-                    SimilarClause(
-                        text=sc.get("text", ""),
-                        score=sc.get("score", 0.0),
-                        severity=sc.get("severity", "unknown"),
-                        clause_type=sc.get("clause_type", "unknown"),
-                        match_id=sc.get("match_id") or None,
-                        rule_id=sc.get("rule_id") or None,
-                        rule_name=sc.get("rule_name") or None,
-                    )
-                    for sc in analysis.get("similar_clauses", [])
-                ],
-            )
-            for analysis in analyses
-        ]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.error("Text contract analysis failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Contract analysis failed: {str(exc)}")
 
-        session_summary = build_summary(analyses)
-        session_id = create_session(file.filename or "uploaded_contract.pdf", analyses, session_summary)
-        
-        return AnalysisResponse(
-            results=results,
-            session_id=session_id,
-            agreement_type=agreement_type,
-            user_type=user_type,
-        )
-        
-    except HTTPException:
-        # Re-raise HTTP exceptions (validation errors)
-        raise
-        
-    except Exception as e:
-        # Log and return 500 for pipeline errors
-        logger.error(f"Analysis pipeline failed: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Contract analysis failed: {str(e)}"
-        )
-        
-    finally:
-        # Clean up temporary file
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-                logger.info(f"Cleaned up temporary file: {temp_path}")
-            except Exception as e:
-                logger.warning(f"Failed to delete temporary file: {e}")
+    results = _build_clause_results(analyses)
+    session_summary = build_summary(analyses)
+    session_title = (payload.title or "").strip() or "pasted_contract.txt"
+    session_id = create_session(session_title, analyses, session_summary)
+
+    return AnalysisResponse(
+        results=results,
+        session_id=session_id,
+        agreement_type=resolved_agreement_type,
+        user_type=resolved_user_type,
+    )
 
 
 # Summary endpoint
@@ -428,86 +490,24 @@ async def summarize_contract_endpoint(
              -F "file=@contract.pdf"
     """
     logger.info(f"Received upload for summarization: {file.filename}")
-    
-    # Validate file type
-    if not file.filename.lower().endswith('.pdf'):
-        logger.warning(f"Invalid file type: {file.filename}")
-        raise HTTPException(
-            status_code=400,
-            detail="Only PDF files are accepted. Please upload a .pdf file."
-        )
-    
-    try:
-        agreement_type, user_type = validate_agreement_selection(agreement_type, user_type)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    _, _, _, analyses = await _analyze_uploaded_pdf(
+        file,
+        agreement_type,
+        user_type,
+        error_prefix="Contract summarization failed",
+    )
 
-    # Create a temporary file to store the upload
-    temp_file = None
-    temp_path = None
-    
     try:
-        # Create temporary file
-        temp_file = tempfile.NamedTemporaryFile(
-            suffix='.pdf',
-            delete=False
-        )
-        temp_path = temp_file.name
-        
-        # Write uploaded file to temp location
-        content = await file.read()
-        temp_file.write(content)
-        temp_file.close()
-        
-        logger.info(f"Saved upload to temporary file: {temp_path}")
-        
-        # Validate PDF structure
-        try:
-            validate_pdf(temp_path)
-        except ValueError as e:
-            logger.warning(f"PDF validation failed: {e}")
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid PDF file: {str(e)}"
-            )
-        
-        # Run analysis pipeline
-        logger.info("Starting contract analysis pipeline for summarization...")
-        analyses = analyze_contract(
-            temp_path,
-            verbose=False,
-            agreement_type=agreement_type,
-            user_type=user_type,
-        )
-        logger.info(f"Analysis complete: {len(analyses)} clauses analyzed")
-        
-        # Generate summary
         logger.info("Generating contract summary...")
         summary = summarize_contract_analysis(analyses)
         logger.info("Summary generation complete")
-        
         return SummaryResponse(summary=summary)
-        
-    except HTTPException:
-        # Re-raise HTTP exceptions (validation errors)
-        raise
-        
-    except Exception as e:
-        # Log and return 500 for pipeline errors
-        logger.error(f"Summarization pipeline failed: {e}", exc_info=True)
+    except Exception as exc:
+        logger.error(f"Summarization pipeline failed: {exc}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Contract summarization failed: {str(e)}"
+            detail=f"Contract summarization failed: {str(exc)}",
         )
-        
-    finally:
-        # Clean up temporary file
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-                logger.info(f"Cleaned up temporary file: {temp_path}")
-            except Exception as e:
-                logger.warning(f"Failed to delete temporary file: {e}")
 
 
 @app.post("/chat/upload", response_model=ChatUploadResponse)
@@ -517,52 +517,25 @@ async def upload_for_chat_endpoint(
     user_type: str = Form(DEFAULT_CONTEXT_USER_TYPE),
 ):
     """Upload a PDF, analyze it, and create a persistent chatbot session."""
-    if not file.filename.lower().endswith('.pdf'):
-        raise HTTPException(status_code=400, detail="Only PDF files are accepted.")
+    filename, resolved_agreement_type, resolved_user_type, analyses = await _analyze_uploaded_pdf(
+        file,
+        agreement_type,
+        user_type,
+        error_prefix="Chat bootstrap failed",
+    )
 
-    try:
-        agreement_type, user_type = validate_agreement_selection(agreement_type, user_type)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    summary = build_summary(analyses)
+    session_id = create_session(filename or "uploaded_contract.pdf", analyses, summary)
+    high_risk_count = len([a for a in analyses if a.get("risk_level") == "HIGH"])
 
-    temp_path = None
-    try:
-        tmp = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
-        temp_path = tmp.name
-        content = await file.read()
-        tmp.write(content)
-        tmp.close()
-
-        validate_pdf(temp_path)
-        analyses = analyze_contract(
-            temp_path,
-            verbose=False,
-            agreement_type=agreement_type,
-            user_type=user_type,
-        )
-        summary = build_summary(analyses)
-        session_id = create_session(file.filename or "uploaded_contract.pdf", analyses, summary)
-
-        high_risk_count = len([a for a in analyses if a.get("risk_level") == "HIGH"])
-        return ChatUploadResponse(
-            session_id=session_id,
-            clause_count=len(analyses),
-            high_risk_count=high_risk_count,
-            summary=summary,
-            agreement_type=agreement_type,
-            user_type=user_type,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Chat upload bootstrap failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Chat bootstrap failed: {str(e)}")
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except Exception:
-                pass
+    return ChatUploadResponse(
+        session_id=session_id,
+        clause_count=len(analyses),
+        high_risk_count=high_risk_count,
+        summary=summary,
+        agreement_type=resolved_agreement_type,
+        user_type=resolved_user_type,
+    )
 
 
 @app.post("/chat/ask", response_model=ChatAskResponse)
@@ -676,26 +649,7 @@ async def get_chat_session_detail(session_id: str):
     analyses = session.get("analyses", []) or []
     fresh_history = get_messages(session_id, limit=30)
 
-    results = [
-        ClauseResult(
-            clause=analysis.get("clause_text", ""),
-            risk_level=analysis.get("risk_level", "UNKNOWN"),
-            explanation=analysis.get("explanation", ""),
-            similar_clauses=[
-                SimilarClause(
-                    text=sc.get("text", ""),
-                    score=float(sc.get("score", 0.0)),
-                    severity=sc.get("severity", "unknown"),
-                    clause_type=sc.get("clause_type", "unknown"),
-                    match_id=sc.get("match_id") or None,
-                    rule_id=sc.get("rule_id") or None,
-                    rule_name=sc.get("rule_name") or None,
-                )
-                for sc in analysis.get("similar_clauses", [])
-            ],
-        )
-        for analysis in analyses
-    ]
+    results = _build_clause_results(analyses)
 
     agreement_type = None
     user_type = None
@@ -725,6 +679,14 @@ async def get_chat_session_detail(session_id: str):
         created_at=float(session.get("created_at", 0.0)),
         updated_at=float(session.get("updated_at", 0.0)),
     )
+
+
+@app.delete("/chat/sessions/{session_id}", response_model=DeleteSessionResponse)
+async def delete_chat_session_endpoint(session_id: str):
+    """Delete a stored chat session and all associated messages."""
+    if not delete_session(session_id):
+        raise HTTPException(status_code=404, detail="Chat session not found or expired.")
+    return DeleteSessionResponse(deleted=True, session_id=session_id)
 
 
 if __name__ == "__main__":

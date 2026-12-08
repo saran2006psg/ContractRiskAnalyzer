@@ -12,10 +12,7 @@ from typing import List, Dict, Any, Optional
 try:
     from pinecone import Pinecone
 except ImportError:
-    raise ImportError(
-        "pinecone is required for vector retrieval. "
-        "Install it with: pip install pinecone"
-    )
+    Pinecone = None
 
 try:
     from dotenv import load_dotenv
@@ -53,6 +50,12 @@ def _init_pinecone() -> Any:
     if _pinecone_index is not None:
         return _pinecone_index
     
+    if Pinecone is None:
+        raise ImportError(
+            "pinecone is required for vector retrieval. "
+            "Install it with: pip install pinecone"
+        )
+
     # Get API key from environment
     api_key = os.getenv("PINECONE_API_KEY")
     

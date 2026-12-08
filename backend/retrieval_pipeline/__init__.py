@@ -72,6 +72,7 @@ from .llm_reasoner import (
 # Import main pipeline function
 from .main import (
     analyze_contract,
+    analyze_contract_text,
     main
 )
 
@@ -117,5 +118,6 @@ __all__ = [
     
     # Main Pipeline
     "analyze_contract",
+    "analyze_contract_text",
     "main",
 ]

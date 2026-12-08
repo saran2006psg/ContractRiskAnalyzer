@@ -94,6 +94,110 @@ def print_summary(summary: Dict[str, Any]):
     print_separator("=")
 
 
+def _analyze_extracted_text(
+    text: str,
+    verbose: bool = False,
+    agreement_type: str = "Company Sales Agreement",
+    user_type: str = "Buyer",
+    source_label: str = "contract",
+) -> List[Dict[str, Any]]:
+    """Segment contract text, retrieve similar clauses, and run risk analysis."""
+    # Stage 2: Segment into clauses
+    if verbose:
+        print("\n[2/5] ✂️  Segmenting text into clauses...")
+
+    try:
+        clauses = segment_clauses(text)
+        logger.info(f"Segmented into {len(clauses)} clauses")
+        if verbose:
+            print(f"      ✓ Segmented into {len(clauses)} clauses")
+
+        if not clauses:
+            raise ValueError(f"No valid clauses extracted from {source_label}")
+
+    except Exception as e:
+        logger.error(f"Clause segmentation failed: {e}")
+        raise
+
+    # Stage 3: Generate embeddings
+    if verbose:
+        print(f"\n[3/5] 🧮 Generating embeddings for {len(clauses)} clauses...")
+
+    try:
+        vectors = embed_clauses(clauses, show_progress=verbose)
+        logger.info(f"Generated {len(vectors)} embedding vectors")
+        if verbose:
+            print(f"      ✓ Generated {len(vectors)} embedding vectors")
+    except Exception as e:
+        logger.error(f"Embedding generation failed: {e}")
+        raise
+
+    # Stage 4: Query Pinecone
+    if verbose:
+        print(f"\n[4/5] 🔍 Querying Pinecone for similar clauses...")
+
+    try:
+        query_results = query_pinecone_batch(vectors)
+        logger.info(f"Completed {len(query_results)} Pinecone queries")
+        if verbose:
+            print(f"      ✓ Completed {len(query_results)} queries")
+    except Exception as e:
+        logger.error(f"Pinecone querying failed: {e}")
+        raise
+
+    # Stage 5: Analyze risk
+    if verbose:
+        print(f"\n[5/5] 🎯 Analyzing risk levels...")
+
+    try:
+        analyses = analyze_risk_batch(
+            clauses,
+            query_results,
+            agreement_type=agreement_type,
+            user_type=user_type,
+        )
+        logger.info(f"Completed risk analysis for {len(analyses)} clauses")
+        if verbose:
+            print(f"      ✓ Analyzed {len(analyses)} clauses")
+    except Exception as e:
+        logger.error(f"Risk analysis failed: {e}")
+        raise
+
+    logger.info("Contract analysis complete")
+    return analyses
+
+
+def analyze_contract_text(
+    text: str,
+    verbose: bool = False,
+    agreement_type: str = "Company Sales Agreement",
+    user_type: str = "Buyer",
+) -> List[Dict[str, Any]]:
+    """
+    Analyze raw contract text directly without requiring a PDF file.
+
+    Args:
+        text: Full contract text to segment and evaluate
+        verbose: Whether to print detailed progress information
+        agreement_type: Agreement template used for role-aware review
+        user_type: Reviewing user role within the agreement type
+
+    Returns:
+        List of risk analysis results, one per clause
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Contract text cannot be empty")
+
+    logger.info("Starting raw contract text analysis (%d chars)", len(text))
+    return _analyze_extracted_text(
+        text,
+        verbose=verbose,
+        agreement_type=agreement_type,
+        user_type=user_type,
+        source_label="contract text",
+    )
+
+
 def analyze_contract(
     pdf_path: str,
     verbose: bool = False,
@@ -143,70 +247,13 @@ def analyze_contract(
         logger.error(f"PDF extraction failed: {e}")
         raise
     
-    # Stage 2: Segment into clauses
-    if verbose:
-        print("\n[2/5] ✂️  Segmenting text into clauses...")
-    
-    try:
-        clauses = segment_clauses(text)
-        logger.info(f"Segmented into {len(clauses)} clauses")
-        if verbose:
-            print(f"      ✓ Segmented into {len(clauses)} clauses")
-        
-        if not clauses:
-            raise ValueError("No valid clauses extracted from PDF")
-            
-    except Exception as e:
-        logger.error(f"Clause segmentation failed: {e}")
-        raise
-    
-    # Stage 3: Generate embeddings
-    if verbose:
-        print(f"\n[3/5] 🧮 Generating embeddings for {len(clauses)} clauses...")
-    
-    try:
-        vectors = embed_clauses(clauses, show_progress=verbose)
-        logger.info(f"Generated {len(vectors)} embedding vectors")
-        if verbose:
-            print(f"      ✓ Generated {len(vectors)} embedding vectors")
-    except Exception as e:
-        logger.error(f"Embedding generation failed: {e}")
-        raise
-    
-    # Stage 4: Query Pinecone
-    if verbose:
-        print(f"\n[4/5] 🔍 Querying Pinecone for similar clauses...")
-    
-    try:
-        query_results = query_pinecone_batch(vectors)
-        logger.info(f"Completed {len(query_results)} Pinecone queries")
-        if verbose:
-            print(f"      ✓ Completed {len(query_results)} queries")
-    except Exception as e:
-        logger.error(f"Pinecone querying failed: {e}")
-        raise
-    
-    # Stage 5: Analyze risk
-    if verbose:
-        print(f"\n[5/5] 🎯 Analyzing risk levels...")
-    
-    try:
-        analyses = analyze_risk_batch(
-            clauses,
-            query_results,
-            agreement_type=agreement_type,
-            user_type=user_type,
-        )
-        logger.info(f"Completed risk analysis for {len(analyses)} clauses")
-        if verbose:
-            print(f"      ✓ Analyzed {len(analyses)} clauses")
-    except Exception as e:
-        logger.error(f"Risk analysis failed: {e}")
-        raise
-    
-    logger.info("Contract analysis complete")
-    
-    return analyses
+    return _analyze_extracted_text(
+        text,
+        verbose=verbose,
+        agreement_type=agreement_type,
+        user_type=user_type,
+        source_label="PDF",
+    )
 
 
 def main(pdf_path: str = None):
